@@ -160,6 +160,69 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// check that the devices of the recurrent layers support GATED_DELTA_NET with replay of pending tokens
+static bool llama_gdn_replay_supported(const llama_model & model, uint32_t n_rs_seq) {
+    const auto & hparams = model.hparams;
+
+    const bool    kda    = hparams.n_embd_head_kda != 0;
+    const int64_t S_k    = kda ? (int64_t) hparams.n_embd_head_kda : (int64_t) hparams.ssm_d_state;
+    const int64_t H_k    = kda ? (int64_t) hparams.n_head()        : (int64_t) hparams.ssm_n_group;
+    const int64_t H_v    = kda ? H_k : (int64_t) hparams.ssm_dt_rank;
+    const int64_t S_v    = kda ? S_k : (int64_t) hparams.ssm_d_inner / std::max<int64_t>(H_v, 1);
+    const int64_t g0     = kda ? S_k : 1;
+    const int64_t n_pend = (int64_t) n_rs_seq + 1;
+
+    if (S_k <= 0 || H_k <= 0 || S_v <= 0 || H_v <= 0) {
+        return true;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ 16*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        return true;
+    }
+
+    ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_k, H_k,      1, 1);
+    ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_k, H_k,      1, 1);
+    ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H_v,      1, 1);
+    ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0,  H_v,      1, 1);
+    ggml_tensor * b     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1,   H_v,      1, 1);
+    ggml_tensor * st    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, S_v,    H_v, 1);
+    ggml_tensor * pk    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_k, H_k, n_pend, 1);
+    ggml_tensor * pv    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H_v, n_pend, 1);
+    ggml_tensor * pgb   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0,  H_v, 2*n_pend, 1);
+    ggml_tensor * n_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+
+    ggml_tensor * op = ggml_gated_delta_net_ext(ctx, q, k, v, g, b, st, pk, pv, pgb, n_rep, true);
+
+    bool supported = true;
+    std::vector<ggml_backend_dev_t> checked;
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (!hparams.is_recr(il)) {
+            continue;
+        }
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        if (dev == nullptr || std::find(checked.begin(), checked.end(), dev) != checked.end()) {
+            continue;
+        }
+        checked.push_back(dev);
+        if (!ggml_backend_dev_supports_op(dev, op)) {
+            LLAMA_LOG_WARN("%s: device %s does not support GATED_DELTA_NET replay, disabling recurrent partial rollback\n",
+                    __func__, ggml_backend_dev_name(dev));
+            supported = false;
+            break;
+        }
+    }
+
+    ggml_free(ctx);
+
+    return supported;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -197,6 +260,13 @@ llama_context::llama_context(
             // KDA
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
+
+    // backends can reject the replay (e.g. SYCL): the gdn op would then fall back to the CPU, which is slow and
+    // aborts with -sm tensor, so disable the partial rollback instead (speculative decoding then uses checkpoints)
+    if (cparams.rs_replay && !llama_gdn_replay_supported(model, cparams.n_rs_seq)) {
+        cparams.rs_replay = false;
+        cparams.n_rs_seq  = 0;
+    }
 
     cparams.n_threads               = params.n_threads;
     cparams.n_threads_batch         = params.n_threads_batch;
