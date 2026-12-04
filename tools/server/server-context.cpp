@@ -3437,6 +3437,9 @@ private:
             if (slot.is_processing()) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
                 slot.release();
+
+                // the failed batch may not have reached the memory, so the cached prompt cannot be trusted
+                slot.prompt_clear();
             }
         }
     }
