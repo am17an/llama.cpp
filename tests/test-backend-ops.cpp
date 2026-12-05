@@ -15081,6 +15081,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {64, 48, 48, 1}, {156, 104, 64, 1}, (ggml_scale_mode)(mode | GGML_SCALE_FLAG_ALIGN_CORNERS), {2, 0, 1, 3}));
     }
 
+    // 2 GiB src byte stride nb[3] (4 GiB src) and > 2^31-element dst (8 GiB). Too large to be enabled by default.
+    //for (ggml_scale_mode mode : {GGML_SCALE_MODE_NEAREST, GGML_SCALE_MODE_BILINEAR, GGML_SCALE_MODE_BICUBIC, ggml_scale_mode(GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ANTIALIAS)}) {
+    //    test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {1024, 1024, 512, 2}, {16, 16, 4, 2}, mode));
+    //    test_cases.emplace_back(new test_interpolate(GGML_TYPE_F32, {64, 32, 1, 1}, {65536, 32769, 1, 1}, mode));
+    //}
+
     test_cases.emplace_back(new test_sum());
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, {11, 5, 6, 3}, {0, 2, 1, 3}));  // row-contiguous but non-contiguous
     test_cases.emplace_back(new test_sum(GGML_TYPE_F32, {11, 5, 6, 3}, {0, 3, 2, 1}));
