@@ -1,34 +1,34 @@
 #include "upscale.cuh"
 
 static __global__ void upscale_f32(const float * x, float * dst,
-        const int nb00, const int nb01, const int nb02, const int nb03,
-        const int ne10, const int ne11, const int ne12, const int ne13,
+        const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t ne13,
         const float sf0, const float sf1, const float sf2, const float sf3) {
-    int index = threadIdx.x + blockIdx.x * blockDim.x;
+    const int64_t index = (int64_t) threadIdx.x + (int64_t) blockIdx.x * blockDim.x;
     if (index >= ne10 * ne11 * ne12 * ne13) {
         return;
     }
 
-    int i10 = index % ne10;
-    int i11 = (index / ne10) % ne11;
-    int i12 = (index / (ne10 * ne11)) % ne12;
-    int i13 = (index / (ne10 * ne11 * ne12)) % ne13;
+    const int64_t i10 = index % ne10;
+    const int64_t i11 = (index / ne10) % ne11;
+    const int64_t i12 = (index / (ne10 * ne11)) % ne12;
+    const int64_t i13 = (index / (ne10 * ne11 * ne12)) % ne13;
 
-    int i00 = i10 / sf0;
-    int i01 = i11 / sf1;
-    int i02 = i12 / sf2;
-    int i03 = i13 / sf3;
+    const int64_t i00 = i10 / sf0;
+    const int64_t i01 = i11 / sf1;
+    const int64_t i02 = i12 / sf2;
+    const int64_t i03 = i13 / sf3;
 
     dst[index] = *( (const float *)((const char *)x + i03 * nb03 + i02 * nb02 + i01 * nb01 + i00 * nb00) );
 }
 
 static __global__ void upscale_f32_bilinear(const float * x, float * dst,
-        const int nb00, const int nb01, const int nb02, const int nb03,
+        const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
         const int ne00_src, const int ne01_src,
-        const int ne10_dst, const int ne11_dst, const int ne12_dst, const int ne13_dst,
+        const int64_t ne10_dst, const int64_t ne11_dst, const int64_t ne12_dst, const int64_t ne13_dst,
         const float sf0, const float sf1, const float sf2, const float sf3,
         const float pixel_offset) {
-    const int64_t index              = threadIdx.x + blockIdx.x * blockDim.x;
+    const int64_t index              = (int64_t) threadIdx.x + (int64_t) blockIdx.x * blockDim.x;
     const int64_t dst_total_elements = ne10_dst * ne11_dst * ne12_dst * ne13_dst;
 
     if (index >= dst_total_elements) {
@@ -84,12 +84,12 @@ static __global__ void upscale_f32_bilinear(const float * x, float * dst,
 // Similar to F.interpolate(..., mode="bilinear", align_corners=False, antialias=True)
 // https://github.com/pytorch/pytorch/blob/8871ff29b743948d1225389d5b7068f37b22750b/aten/src/ATen/native/cpu/UpSampleKernel.cpp
 static __global__ void upscale_f32_bilinear_antialias(const float * src0, float * dst,
-        const int nb00, const int nb01, const int nb02, const int nb03,
+        const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
         const int ne00_src, const int ne01_src,
-        const int ne10_dst, const int ne11_dst, const int ne12_dst, const int ne13_dst,
+        const int64_t ne10_dst, const int64_t ne11_dst, const int64_t ne12_dst, const int64_t ne13_dst,
         const float sf0, const float sf1, const float sf2, const float sf3,
         const float pixel_offset) {
-    const int64_t index              = threadIdx.x + blockIdx.x * blockDim.x;
+    const int64_t index              = (int64_t) threadIdx.x + (int64_t) blockIdx.x * blockDim.x;
     const int64_t dst_total_elements = ne10_dst * ne11_dst * ne12_dst * ne13_dst;
 
     if (index >= dst_total_elements) {
@@ -168,14 +168,14 @@ static __device__ float bicubic(float p0, float p1, float p2, float p3, float x)
 } // namespace bicubic_interpolation
 
 static __global__ void upscale_f32_bicubic(const float * x, float * dst,
-        const int nb00, const int nb01, const int nb02, const int nb03,
+        const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
         const int ne00_src, const int ne01_src,
-        const int ne10_dst, const int ne11_dst, const int ne12_dst, const int ne13_dst,
+        const int64_t ne10_dst, const int64_t ne11_dst, const int64_t ne12_dst, const int64_t ne13_dst,
         const float sf0, const float sf1, const float sf2, const float sf3,
         const float pixel_offset) {
     using bicubic_interpolation::bicubic;
 
-    const int64_t index              = threadIdx.x + blockIdx.x * blockDim.x;
+    const int64_t index              = (int64_t) threadIdx.x + (int64_t) blockIdx.x * blockDim.x;
     const int64_t dst_total_elements = ne10_dst * ne11_dst * ne12_dst * ne13_dst;
 
     if (index >= dst_total_elements) {
@@ -216,8 +216,8 @@ static __global__ void upscale_f32_bicubic(const float * x, float * dst,
 }
 
 static void upscale_f32_cuda(const float * x, float * dst,
-        const int nb00, const int nb01, const int nb02, const int nb03,
-        const int ne10, const int ne11, const int ne12, const int ne13,
+        const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
+        const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t ne13,
         const float sf0, const float sf1, const float sf2, const float sf3,
         cudaStream_t stream) {
     const int64_t dst_size   = ne10 * ne11 * ne12 * ne13;
@@ -227,9 +227,9 @@ static void upscale_f32_cuda(const float * x, float * dst,
 }
 
 static void upscale_f32_bilinear_cuda(const float * x, float * dst,
-        const int nb00, const int nb01, const int nb02, const int nb03,
+        const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
         const int ne00_src, const int ne01_src,
-        const int ne10_dst, const int ne11_dst, const int ne12_dst, const int ne13_dst,
+        const int64_t ne10_dst, const int64_t ne11_dst, const int64_t ne12_dst, const int64_t ne13_dst,
         const float sf0, const float sf1, const float sf2, const float sf3,
         const float pixel_offset, bool antialias, cudaStream_t stream) {
     const int64_t dst_size   = ne10_dst * ne11_dst * ne12_dst * ne13_dst;
@@ -243,9 +243,9 @@ static void upscale_f32_bilinear_cuda(const float * x, float * dst,
 }
 
 static void upscale_f32_bicubic_cuda(const float * x, float * dst,
-        const int nb00, const int nb01, const int nb02, const int nb03,
+        const int64_t nb00, const int64_t nb01, const int64_t nb02, const int64_t nb03,
         const int ne00_src, const int ne01_src,
-        const int ne10_dst, const int ne11_dst, const int ne12_dst, const int ne13_dst,
+        const int64_t ne10_dst, const int64_t ne11_dst, const int64_t ne12_dst, const int64_t ne13_dst,
         const float sf0, const float sf1, const float sf2, const float sf3,
         const float pixel_offset, cudaStream_t stream) {
     const int64_t dst_size   = ne10_dst * ne11_dst * ne12_dst * ne13_dst;
