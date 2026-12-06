@@ -308,6 +308,10 @@ namespace GGUFMeta {
         const gguf_context * ctx = metadata;
         const int kid = gguf_find_key(ctx, key.c_str());
 
+        if (kv_overrides.find(key) != kv_overrides.end()) {
+            LLAMA_LOG_WARN("%s: override for array key '%s' is ignored, this key can not be overridden\n", __func__, key.c_str());
+        }
+
         if (kid < 0 || gguf_get_kv_type(ctx, kid) != GGUF_TYPE_ARRAY) {
             if (required) {
                 throw std::runtime_error(format("array key not found in model: %s", key.c_str()));
@@ -353,6 +357,10 @@ namespace GGUFMeta {
     bool llama_model_loader::get_arr(const std::string & key, std::array<T, N_MAX> & result, bool required) {
         const gguf_context * ctx = metadata;
         const int kid = gguf_find_key(ctx, key.c_str());
+
+        if (kv_overrides.find(key) != kv_overrides.end()) {
+            LLAMA_LOG_WARN("%s: override for array key '%s' is ignored, this key can not be overridden\n", __func__, key.c_str());
+        }
 
         if (kid < 0 || gguf_get_kv_type(ctx, kid) != GGUF_TYPE_ARRAY) {
             if (required) {
@@ -462,6 +470,18 @@ namespace GGUFMeta {
     // get array of n <= N_MAX elements, or a single element repeated n times
     template<typename T, size_t N_MAX>
     bool llama_model_loader::get_key_or_arr(const std::string & key, std::array<T, N_MAX> & result, uint32_t n, bool required) {
+        // a scalar override applies to all n elements, also when the model stores the key as an array
+        const auto it = kv_overrides.find(key);
+        if (it != kv_overrides.end() && n <= N_MAX) {
+            T value;
+            if (GGUFMeta::GKV<T>::set(metadata, -1, value, &it->second)) {
+                for (uint32_t i = 0; i < n; i++) {
+                    result[i] = value;
+                }
+                return true;
+            }
+        }
+
         const int kid = gguf_find_key(metadata, key.c_str());
 
         if (kid < 0) {
