@@ -870,6 +870,15 @@ static test_result test_host_weight_read_by_several_splits(ggml_backend_t gpu, g
             return fail("n_pass = %d: got %zu distinct copy names, expected %d", n_pass, cb_state.dst_names.size(), 2*n_pass);
         }
 
+        // eval callbacks (e.g. llama-imatrix) take the name of the source weight after the first '#'
+        for (const std::string & name : cb_state.dst_names) {
+            const size_t pos = name.find('#');
+            const std::string src_name = pos == std::string::npos ? "" : name.substr(pos + 1);
+            if (src_name.empty() || (src_name != "wb" && std::string(ggml_get_name(wa)).compare(0, src_name.size(), src_name) != 0)) {
+                return fail("n_pass = %d: copy name '%s' does not have the weight name after the first '#'", n_pass, name.c_str());
+            }
+        }
+
         if (n_pass == 1) {
             buf_size_one_pass = buf_size;
         } else if (buf_size > buf_size_one_pass) {
