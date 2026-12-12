@@ -622,6 +622,10 @@ struct server_slot {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
+        // the outputs of the target context are reserved for the configured draft size (see server_output_limits),
+        // and the drafters add a token before they check their n_max, so with n_max = 0 they would still draft one
+        n_draft_max = std::min(n_draft_max, common_speculative_n_max(spec));
+
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
         return n_draft_max;
