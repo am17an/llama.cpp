@@ -16169,6 +16169,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {281, 128, 1, 1}, 2, 2));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {257, 7, 1, 1}, 0, 256));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {2, 16777217, 1, 1}, 1, 1));
+    test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3, 1, 65536, 1}, 1, 2));
+    test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3, 1, 1, 65536}, 1, 2));
+    test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3, 2, 65537, 3}, 2, 1));
+    test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3, 2, 3, 65537}, 2, 1));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 384, 4, 1}));
     test_cases.emplace_back(new test_roll());
     test_cases.emplace_back(new test_roll(3, -2, 1, -1, true));

@@ -20,9 +20,6 @@ static __global__ __launch_bounds__(CUDA_PAD_REFLECT_1D_BLOCK_SIZE, 1) void
         const int                 p0,
         const int                 p1,
         const uint32_t            block_offset) {
-    const int64_t i3 = blockIdx.z;
-    const int64_t i2 = blockIdx.y;
-
     const uint2   div_mod_packed = fast_div_modulo(blockIdx.x + block_offset, ne01);
     const int64_t tile1          = div_mod_packed.y;  // i1
     const int64_t tile0          = div_mod_packed.x;  // nth i0 tile
@@ -30,12 +27,9 @@ static __global__ __launch_bounds__(CUDA_PAD_REFLECT_1D_BLOCK_SIZE, 1) void
     const int64_t i0             = threadIdx.x + tile0 * blockDim.x;
 
     // ne01.z is original value of unpacked ne01 (see init_fastdiv_values in common.cuh)
-    if (i0 >= ne0 || i1 >= ne01.z || i2 >= ne02 || i3 >= ne03) {
+    if (i0 >= ne0 || i1 >= ne01.z) {
         return;
     }
-
-    const char * src0_ptr = (const char *) src0 + i3 * nb03 + i2 * nb02 + i1 * nb01;
-    char *       dst_ptr  = (char *) dst + i3 * nb3 + i2 * nb2 + i1 * nb1;
 
     const int64_t rel_i0 = i0 - p0;  // relative i0 in src0
     int64_t src_idx;
@@ -50,8 +44,16 @@ static __global__ __launch_bounds__(CUDA_PAD_REFLECT_1D_BLOCK_SIZE, 1) void
         // Right padding - reflect
         src_idx = 2 * ne00 - 2 - rel_i0;
     }
-    const float value               = *(const float *) (src0_ptr + src_idx * nb00);
-    *(float *) (dst_ptr + i0 * nb0) = value;
+
+    // the grid covers at most 65535 of i2 and of i3, each block strides over the rest
+    for (int64_t i3 = blockIdx.z; i3 < ne03; i3 += gridDim.z) {
+        for (int64_t i2 = blockIdx.y; i2 < ne02; i2 += gridDim.y) {
+            const char * src0_ptr = (const char *) src0 + i3 * nb03 + i2 * nb02 + i1 * nb01;
+            char *       dst_ptr  = (char *) dst + i3 * nb3 + i2 * nb2 + i1 * nb1;
+
+            *(float *) (dst_ptr + i0 * nb0) = *(const float *) (src0_ptr + src_idx * nb00);
+        }
+    }
 
     GGML_UNUSED(p1);
 }
@@ -80,16 +82,18 @@ void ggml_cuda_op_pad_reflect_1d(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     constexpr int64_t bx         = CUDA_PAD_REFLECT_1D_BLOCK_SIZE;  // threads per block (x)
     constexpr int64_t max_blocks = UINT32_MAX / bx;                 // HIP refuses more than 2^32 threads per grid dimension
+    constexpr int64_t max_grid_yz = 65535;                          // CUDA limit of gridDim.y and gridDim.z
     const int64_t     tiles0     = (ne0 + bx - 1) / bx;             // number of tiles along i0
     const int64_t     nblocks    = ne01 * tiles0;                   // blocks covering i1 and all tiles of i0
     GGML_ASSERT(nblocks <= UINT32_MAX);
     const dim3        block_dims((unsigned) bx, 1, 1);
 
     // grid.x covers a chunk of at most max_blocks of the nblocks
-    // grid.y covers i2: [ne02]
-    // grid.z covers i3: [ne03]
+    // grid.y covers i2: [ne02], capped at max_grid_yz
+    // grid.z covers i3: [ne03], capped at max_grid_yz
     for (int64_t offset = 0; offset < nblocks; offset += max_blocks) {
-        const dim3 grid_dims((unsigned) std::min(nblocks - offset, max_blocks), (unsigned) ne02, (unsigned) ne03);
+        const dim3 grid_dims((unsigned) std::min(nblocks - offset, max_blocks), (unsigned) std::min(ne02, max_grid_yz),
+                             (unsigned) std::min(ne03, max_grid_yz));
 
         pad_reflect_1d_kernel_f32<<<grid_dims, block_dims, 0, stream>>>(
             src0->data, dst->data, ne0, ne00, ne01_packed, ne02, ne03, src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
