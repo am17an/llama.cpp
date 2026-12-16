@@ -198,6 +198,61 @@ int main(int argc, char ** argv) {
         ggml_free(ctx_graph);
     }
 
+    // Large graphs are evicted by the number of tensors they hold (GRAPH_CACHE_MAX_TENSORS) long
+    // before GRAPH_CACHE_MAX graphs are cached; client and server must clear at the same point.
+    // Cache graph X, cache enough large graphs to clear the caches a few times, then compute X again.
+    {
+        const int n_add = 4096;
+        ggml_init_params params_big = {
+            /* .mem_size   = */ (n_add + 2)*ggml_tensor_overhead() + ggml_graph_overhead_custom(n_add, false),
+            /* .mem_buffer = */ nullptr,
+            /* .no_alloc   = */ true,
+        };
+        ggml_context * ctx_big = ggml_init(params_big);
+        ggml_tensor * a = ggml_new_tensor_1d(ctx_big, GGML_TYPE_F32, 4);
+        ggml_tensor * b = ggml_new_tensor_1d(ctx_big, GGML_TYPE_F32, 4);
+        ggml_tensor * c = a;
+        for (int i = 0; i < n_add; i++) {
+            c = ggml_add(ctx_big, c, b);
+        }
+        ggml_backend_buffer_t buffer_big = ggml_backend_alloc_ctx_tensors(ctx_big, backend_a);
+        GGML_ASSERT(buffer_big != nullptr);
+
+        const float data_a[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        ggml_backend_tensor_set(a, data_a, 0, sizeof(data_a));
+
+        ggml_cgraph * graph_big = ggml_new_graph_custom(ctx_big, n_add, false);
+        ggml_build_forward_expand(graph_big, c);
+
+        const float data_b1[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        ggml_backend_tensor_set(b, data_b1, 0, sizeof(data_b1));
+        const uint64_t uid_x = 0x40000;
+        graph_big->uid = uid_x;
+        GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_big) == GGML_STATUS_SUCCESS);
+        for (int i = 0; i < 100; i++) {
+            graph_big->uid = 0x50000 + i;
+            GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_big) == GGML_STATUS_SUCCESS);
+            if (i % 7 == 0) {
+                graph_big->uid = uid_x;
+                GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_big) == GGML_STATUS_SUCCESS);
+            }
+        }
+
+        const float data_b2[4] = { 2.0f, 2.0f, 2.0f, 2.0f };
+        ggml_backend_tensor_set(b, data_b2, 0, sizeof(data_b2));
+        graph_big->uid = uid_x;
+        GGML_ASSERT(ggml_backend_graph_compute(backend_a, graph_big) == GGML_STATUS_SUCCESS);
+
+        float result[4] = {};
+        ggml_backend_tensor_get(c, result, 0, sizeof(result));
+        for (int i = 0; i < 4; i++) {
+            GGML_ASSERT(result[i] == data_a[i] + n_add*data_b2[i]);
+        }
+
+        ggml_backend_buffer_free(buffer_big);
+        ggml_free(ctx_big);
+    }
+
     ggml_free(ctx);
     ggml_backend_free(backend_b);
     ggml_backend_free(backend_a);

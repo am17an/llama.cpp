@@ -122,9 +122,17 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
 // Try RPC_CMD_SET_TENSOR_HASH first when data size is larger than this threshold
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
 
-// Maximum number of graphs cached per device; client and server must use the same value
-// so that both sides clear their caches at the same point in the message stream
-const size_t GRAPH_CACHE_MAX = 1024;
+// Limits of the graph cache of one device: the number of graphs, and the number of tensors
+// (n_nodes + n_tensors of each GRAPH_COMPUTE request) that the cached graphs hold, which is
+// what their memory on the server scales with. Client and server must use the same values,
+// so that both sides clear their caches at the same point in the message stream.
+const size_t GRAPH_CACHE_MAX         = 1024;
+const size_t GRAPH_CACHE_MAX_TENSORS = 256*1024;
+
+// whether a device cache must be cleared before a graph of n_new tensors is added to it
+static bool rpc_graph_cache_full(size_t n_graphs, size_t n_cached, size_t n_new) {
+    return n_graphs >= GRAPH_CACHE_MAX || (n_graphs > 0 && n_cached + n_new > GRAPH_CACHE_MAX_TENSORS);
+}
 
 struct rpc_msg_hello_req {
     uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
@@ -736,6 +744,8 @@ private:
 
     std::mutex graph_mutex;
     std::unordered_map<uint32_t, std::unordered_set<uint64_t>> graph_uids;
+    // tensors held by the graphs in graph_uids, mirrors the server's count
+    std::unordered_map<uint32_t, size_t> graph_n_tensors;
 
     rpc_msg_queue queue;
     socket_ptr    sock;
@@ -1337,7 +1347,7 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
 }
 
 // | rpc_msg_graph_compute_req | nodes (n_nodes * uint64_t) | n_tensors (uint32_t) | tensors (n_tensors * rpc_tensor) |
-static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher) {
+static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, size_t * n_cache = nullptr) {
     const uint32_t n_nodes = cgraph->n_nodes;
     std::vector<rpc_tensor> tensors;
     std::unordered_set<ggml_tensor*> visited;
@@ -1345,6 +1355,9 @@ static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, c
         add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited);
     }
     const uint32_t n_tensors = tensors.size();
+    if (n_cache) {
+        *n_cache = (size_t) n_nodes + n_tensors;
+    }
     rpc_writer writer(sizeof(rpc_msg_graph_compute_req) + n_nodes*sizeof(uint64_t) + sizeof(n_tensors) + n_tensors*sizeof(rpc_tensor));
     writer.write(rpc_msg_graph_compute_req{ device, cgraph->uid, n_nodes });
     for (uint32_t i = 0; i < n_nodes; i++) {
@@ -1364,15 +1377,19 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) 
     if (reuse) {
         call_async<RPC_CMD_GRAPH_RECOMPUTE>({ device, cgraph->uid });
     } else {
+        size_t n_cache = 0;
+        rpc_writer writer = serialize_graph(device, cgraph, this, &n_cache);
         if (cgraph->uid != 0) {
-            if (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
-                LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
-                        __func__, device, device_graph_uids.size());
+            size_t & device_n_tensors = graph_n_tensors[device];
+            if (rpc_graph_cache_full(device_graph_uids.size(), device_n_tensors, n_cache)) {
+                LOG_DBG("[%s] clearing graph cache for device %u (%zu entries, %zu tensors)\n",
+                        __func__, device, device_graph_uids.size(), device_n_tensors);
                 device_graph_uids.clear();
+                device_n_tensors = 0;
             }
             device_graph_uids.insert(cgraph->uid);
+            device_n_tensors += n_cache;
         }
-        rpc_writer writer = serialize_graph(device, cgraph, this);
         LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
         send_async(RPC_CMD_GRAPH_COMPUTE, writer.data(), writer.size());
     }
@@ -1382,6 +1399,7 @@ void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
     // the server discards all of its cached graphs when a buffer is freed, forget them here too
     std::lock_guard<std::mutex> lock(graph_mutex);
     graph_uids.clear();
+    graph_n_tensors.clear();
     call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
 }
 
@@ -1620,6 +1638,7 @@ public:
     rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
         : backends(std::move(all_backends)), cache_dir(cache_dir) {
         stored_graphs.resize(backends.size());
+        stored_graphs_n_tensors.resize(backends.size(), 0);
         comm_states.resize(backends.size());
         ggml_init_params params {
             /*.mem_size   =*/ ggml_tensor_overhead()*2*(1 + GGML_MAX_SRC),
@@ -1658,7 +1677,8 @@ public:
 
     struct stored_graph {
         std::vector<uint8_t>   buffer;
-        ggml_cgraph          * graph;
+        ggml_cgraph          * graph     = nullptr;
+        size_t                 n_tensors = 0; // n_nodes + n_tensors of the request, see GRAPH_CACHE_MAX_TENSORS
     };
 
 private:
@@ -1711,6 +1731,8 @@ private:
     std::unordered_set<ggml_backend_buffer_t> buffers;
     // computed graphs cached per backend, keyed by uid
     std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
+    // tensors held by the cached graphs of each backend
+    std::vector<size_t> stored_graphs_n_tensors;
     std::vector<comm_state> comm_states;
     // SET_TENSOR data is received in chunks through this buffer
     std::vector<uint8_t> set_tensor_buf;
@@ -1946,6 +1968,7 @@ bool rpc_server::free_buffer(const rpc_msg_free_buffer_req & request) {
     for (auto & sgs : stored_graphs) {
         sgs.clear();
     }
+    std::fill(stored_graphs_n_tensors.begin(), stored_graphs_n_tensors.end(), 0);
     ggml_backend_buffer_free(buffer);
     buffers.erase(buffer);
     return true;
@@ -2313,13 +2336,19 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, n_tensors: %u\n", __func__, device, uid, n_nodes, n_tensors);
 
     // graphs with uid == 0 are not cached, see GRAPH_CACHE_MAX for the eviction policy
-    if (uid != 0 && stored_graphs[device].size() >= GRAPH_CACHE_MAX) {
-        LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
-                __func__, device, stored_graphs[device].size());
+    const size_t n_cache = (size_t) n_nodes + n_tensors;
+    if (uid != 0 && rpc_graph_cache_full(stored_graphs[device].size(), stored_graphs_n_tensors[device], n_cache)) {
+        LOG_DBG("[%s] clearing graph cache for device %u (%zu entries, %zu tensors)\n",
+                __func__, device, stored_graphs[device].size(), stored_graphs_n_tensors[device]);
         stored_graphs[device].clear();
+        stored_graphs_n_tensors[device] = 0;
     }
     stored_graph sg_tmp;
     stored_graph & sg = uid != 0 ? stored_graphs[device][uid] : sg_tmp;
+    if (uid != 0) {
+        stored_graphs_n_tensors[device] += n_cache - sg.n_tensors;
+        sg.n_tensors = n_cache;
+    }
 
     size_t buf_size = ggml_tensor_overhead()*(n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
     if (sg.buffer.size() < buf_size) {
