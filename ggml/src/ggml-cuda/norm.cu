@@ -138,7 +138,12 @@ struct rms_norm_convert_dst {
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
+// before Turing the 1024 thread q8_1 variants need more than 64 registers per thread (72 on sm_61) and fail to launch,
+// the bounds are left out for newer GPUs because they change the register allocation there
 template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void>
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_TURING
+__launch_bounds__(block_size, 1)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_TURING
 static __global__ void rms_norm_f32(const T *     x,
                                     T *           dst,
                                     const int     ncols,
