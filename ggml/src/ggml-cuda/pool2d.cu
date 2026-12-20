@@ -78,8 +78,10 @@ static __global__ void pool2d_nchw_kernel_warp(
     const int bw = max(0, start_w);
     const int ew = min(iw, start_w + kw);
 
-    const int win_w     = ew - bw;
-    const int win_elems = (eh - bh) * win_w;
+    // a window that lies entirely in the padding has a negative extent: clamp both so that it reads nothing
+    const int win_h     = max(0, eh - bh);
+    const int win_w     = max(0, ew - bw);
+    const int win_elems = win_h * win_w;
     const To scale = 1. / (kh * kw);
 
     To res;
