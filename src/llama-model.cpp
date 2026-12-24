@@ -491,6 +491,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_attn_kv_b_weight("blk\\.\\d*\\.attn_(k|v)_b\\.weight");
     static const std::regex pattern_attn_gate_weight("blk\\.\\d*\\.attn_gate.weight");
 
+    static const std::regex pattern_ssm_in          ("blk\\.\\d*\\.ssm_in.weight");
     static const std::regex pattern_ssm_dt          ("blk\\.\\d*\\.ssm_dt.bias");
     static const std::regex pattern_ssm_a           ("blk\\.\\d*\\.ssm_a");
     static const std::regex pattern_ssm_alpha       ("blk\\.\\d*\\.ssm_alpha.weight");
@@ -691,6 +692,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         if (std::regex_match(tensor_name, pattern_attn_gate_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight", "ssm_out.weight");
+        }
+        // legacy Qwen 3 Next GGUFs have a fused qkvz projection
+        if (ud->model->arch == LLM_ARCH_QWEN3NEXT && std::regex_match(tensor_name, pattern_ssm_in)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ssm_out.weight");
         }
         if (std::regex_match(tensor_name, pattern_ssm_dt) || std::regex_match(tensor_name, pattern_ssm_a)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight");
@@ -933,33 +938,46 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const int64_t head_dim        = hparams.ssm_d_state;
             const int64_t blck_size_perf  = std::lcm(blck_size, 128);
             const int64_t granularity_qkv = std::lcm(blck_size_perf, head_dim);
+            // Qwen 3 Next: consecutive V heads share a K head, each device must hold all V heads of its K heads
+            // the last segment is the one with the V heads
+            const int64_t head_ratio = ud->model->arch == LLM_ARCH_QWEN3NEXT ? hparams.ssm_dt_rank / hparams.ssm_n_group : 1;
+            auto get_granularity = [&](int64_t granularity) -> std::vector<int64_t> {
+                std::vector<int64_t> ret(segments.size(), granularity);
+                ret.back() *= head_ratio;
+                return ret;
+            };
+            if (std::regex_match(tensor_name, pattern_ssm_in)) {
+                // the q, k, v and z of a K head are consecutive
+                GGML_ASSERT(segments.size() == 1);
+                return {granularity_qkv / head_dim * (tensor->ne[1] / hparams.ssm_n_group)};
+            }
             if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_attn_gate_weight) ||
                     std::regex_match(tensor_name, pattern_ssm_conv1d) || std::regex_match(tensor_name, pattern_ssm_out_weight) ||
                     std::regex_match(tensor_name, pattern_qkv_gate_weight)) {
-                return std::vector<int64_t>(segments.size(), granularity_qkv);
+                return get_granularity(granularity_qkv);
             }
             if (std::regex_match(tensor_name, pattern_ssm_dt) || std::regex_match(tensor_name, pattern_ssm_a) ||
                     std::regex_match(tensor_name, pattern_ssm_alpha) || std::regex_match(tensor_name, pattern_ssm_beta) ||
                     std::regex_match(tensor_name, pattern_ssm_beta_alpha_cat)) {
-                return std::vector<int64_t>(segments.size(), granularity_qkv / head_dim);
+                return get_granularity(granularity_qkv / head_dim);
             }
             if (std::regex_match(tensor_name, pattern_ssm_beta_alpha)) {
-                return std::vector<int64_t>(segments.size(), 2 * (granularity_qkv / head_dim));
+                return get_granularity(2 * (granularity_qkv / head_dim));
             }
             if (std::regex_match(tensor_name, pattern_r_cache)) {
                 // replay: [channels, window + pending], each segment is a single conv column
                 const int64_t n_conv_ch = 2*hparams.ssm_n_group*hparams.ssm_d_state + hparams.ssm_d_inner;
                 const bool    replay    = tensor->ne[0] != n_conv_ch * (hparams.ssm_d_conv - 1);
-                return std::vector<int64_t>(segments.size(), granularity_qkv * (replay ? 1 : hparams.ssm_d_conv - 1));
+                return get_granularity(granularity_qkv * (replay ? 1 : hparams.ssm_d_conv - 1));
             }
             if (std::regex_match(tensor_name, pattern_s_cache)) {
-                return std::vector<int64_t>(segments.size(), granularity_qkv * head_dim);
+                return get_granularity(granularity_qkv * head_dim);
             }
             if (std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache)) {
-                return std::vector<int64_t>(segments.size(), granularity_qkv);
+                return get_granularity(granularity_qkv);
             }
             if (std::regex_match(tensor_name, pattern_spgb_cache)) {
-                return std::vector<int64_t>(segments.size(), granularity_qkv / head_dim);
+                return get_granularity(granularity_qkv / head_dim);
             }
         } else {
             // regular attention
