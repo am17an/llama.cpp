@@ -1029,6 +1029,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
+    if (arch == LLM_ARCH_QWEN3NEXT) {
+        // 2 V heads per K head, the heads must stay together with -sm tensor
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,        uint32_t(8*128));
+        ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,    uint32_t(8));
+        ms.add_kv(LLM_KV_SSM_GROUP_COUNT,       uint32_t(4));
+    }
     if (arch == LLM_ARCH_NEMOCHONK) {
         std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
         kv[1] = 1;
