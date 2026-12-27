@@ -852,6 +852,98 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+// with a full-size SWA cache the saved state keeps the cells masked by the SWA: a restored
+// sequence can be cut back past the window and continued, as with a non-SWA model (--swa-full)
+struct case_state_swa_full : ctx_test {
+    const char * name() const override { return "swaf"; }
+
+    const char * description() const override {
+        return "with swa_full a restored sequence keeps the cells behind the SWA window";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        if (llama_model_n_swa(mr.model) == 0) {
+            return "the model has no SWA";
+        }
+        if (mr.is_recurrent()) {
+            return "the recurrent state cannot be cut back";
+        }
+
+        return ctx_test::skip_reason(mr);
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+        const int n_swa   = llama_model_n_swa(mr.model);
+
+        // the sequence runs 64 tokens past the window, then it is cut back by 48
+        const llama_pos n_tokens = n_swa + 64;
+        const llama_pos n_keep   = n_tokens - 48;
+
+        ctx_opts opts;
+        opts.n_ctx    = GGML_PAD(n_tokens + 64, 256);
+        opts.swa_full = 1;
+
+        llama_context_ptr ctx     = mr.ctx(opts);
+        llama_context_ptr ctx_ref = mr.ctx(opts);
+        if (!ctx || !ctx_ref) {
+            return case_result::fail();
+        }
+
+        if (!decode_gen(ctx.get(), n_vocab, 0, 0, n_tokens)) {
+            TLOG_ERR("%s: failed to decode %d tokens\n", __func__, n_tokens);
+            return case_result::fail();
+        }
+
+        std::vector<uint8_t> state;
+        if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            return case_result::fail();
+        }
+
+        if (!seq_rm(ctx.get(), 0)) {
+            return case_result::fail();
+        }
+
+        if (!set_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            TLOG_ERR("%s: failed to restore seq 0\n", __func__);
+            return case_result::fail();
+        }
+
+        const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx.get()), 0);
+        TLOG_INF("%s: n_swa = %d, restored %d tokens, pos_min = %d\n", __func__, n_swa, n_tokens, pos_min);
+
+        CTX_REQUIRE(pos_min == 0, "the restored sequence lost the cells behind the SWA window");
+
+        // cut back and continue: the logits must match a context that did the same without the
+        // save / restore - the same batches, so that the comparison does not depend on their shapes
+        if (!decode_gen(ctx_ref.get(), n_vocab, 0, 0, n_tokens)) {
+            return case_result::fail();
+        }
+
+        const llama_token token = gen_token(n_vocab, 0, n_keep);
+        for (llama_context * cur : { ctx.get(), ctx_ref.get() }) {
+            CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(cur), 0, n_keep, -1), "seq_rm failed");
+
+            if (!decode_one(cur, token, n_keep)) {
+                return case_result::fail();
+            }
+        }
+
+        std::vector<float> logits;
+        std::vector<float> logits_ref;
+        if (!get_current_logits(ctx.get(), logits) || !get_current_logits(ctx_ref.get(), logits_ref)) {
+            return case_result::fail();
+        }
+
+        const logits_diff diff = compare_logits(logits_ref.data(), logits.data(), n_vocab);
+
+        CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD,
+            "the logits after the cut back differ from the reference, nmse = " + std::to_string(diff.nmse()));
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -867,6 +959,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
+    cases.push_back(std::make_unique<case_state_swa_full>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
 

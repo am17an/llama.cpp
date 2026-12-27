@@ -128,6 +128,9 @@ public:
     // the K/V of layer il are in the file-backed host buffer
     bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
 
+    // the SWA cache is as large as the context (--swa-full), the cells masked by the SWA are kept
+    void set_swa_full(bool value) { swa_full = value; }
+
     // t (or the tensor it views) is in a --kv-offload-dir file, also in a no-alloc load
     static bool tensor_in_file(const ggml_tensor * t);
 
@@ -316,6 +319,9 @@ private:
 
     // SWA
     const uint32_t n_swa = 0;
+
+    // the masked cells stay in the state, the server reuses them as with a non-SWA cache
+    bool swa_full = false;
 
     const bool is_indexer = false;
 
