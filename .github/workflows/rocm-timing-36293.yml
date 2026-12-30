@@ -1,0 +1,225 @@
+name: Windows ROCm timing for PR 36293
+'on':
+  push:
+    branches:
+      - codex/rocm-timing-36293
+permissions:
+  contents: read
+env:
+  CCACHE_DISABLE: '1'
+jobs:
+  before:
+    name: Before (20 native targets)
+    if: github.repository == 'am17an/llama.cpp'
+    runs-on: windows-2022
+    timeout-minutes: 360
+    outputs:
+      ms: ${{ steps.timing.outputs.ms }}
+    steps:
+      - name: Clone
+        id: checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: e5a20b0c0a5a891c64dcd2b03514d39d8821fbe6
+          persist-credentials: false
+      - name: Install Ninja
+        run: |
+          choco install ninja
+      - name: Setup ROCm
+        uses: ./.github/actions/windows-setup-rocm
+        with:
+          version: 10.0.0
+      - name: Setup ROCm Environment
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Activate venv from cache or fresh install
+          & C:\TheRock\build\.venv\Scripts\Activate.ps1
+
+          # Expand the devel tree (idempotent; no-op if already done during install)
+          rocm-sdk init
+          if ($LASTEXITCODE -ne 0) { throw "rocm-sdk init failed with exit code $LASTEXITCODE" }
+
+          # Get ROCm installation paths using the rocm-sdk CLI tool
+          $rocmPath = (rocm-sdk path --root)
+          if (-not $rocmPath) { throw "rocm-sdk path --root returned empty - devel package may not be installed" }
+          $rocmPath = $rocmPath.Trim()
+          $cmakePath = (rocm-sdk path --cmake).Trim()
+          $binPath = (rocm-sdk path --bin).Trim()
+          write-host "ROCm root: $rocmPath"
+          write-host "CMake path: $cmakePath"
+          write-host "Bin path: $binPath"
+
+          echo "HIP_PATH=$rocmPath" >> $env:GITHUB_ENV
+          echo "CMAKE_PREFIX_PATH=$cmakePath" >> $env:GITHUB_ENV
+          echo "HIP_DEVICE_LIB_PATH=$rocmPath\lib\llvm\amdgcn\bitcode" >> $env:GITHUB_ENV
+          echo "HIP_PLATFORM=amd" >> $env:GITHUB_ENV
+          echo "LLVM_PATH=$rocmPath\lib\llvm" >> $env:GITHUB_ENV
+          echo "$binPath" >> $env:GITHUB_PATH
+
+          # Keep venv in PATH for subsequent steps
+          echo "C:\TheRock\build\.venv\Scripts" >> $env:GITHUB_PATH
+      - name: Build
+        run: |
+          Get-CimInstance Win32_Processor | Format-Table Name, NumberOfLogicalProcessors
+          Write-Host "Build parallelism: $env:NUMBER_OF_PROCESSORS"
+          $timer = [System.Diagnostics.Stopwatch]::StartNew()
+          cmake -S . -B build `
+            -G "Ninja Multi-Config" `
+            -DCMAKE_PREFIX_PATH="${env:HIP_PATH}" `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_CPU=OFF `
+            -DGGML_HIP=ON -DGGML_CCACHE=OFF `
+            -DCMAKE_C_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang.exe" `
+            -DCMAKE_CXX_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang++.exe" `
+            -DCMAKE_C_FLAGS="-Wno-error=incompatible-pointer-types" `
+            -DCMAKE_HIP_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang.exe" `
+            -DHIP_PATH="${env:HIP_PATH}" `
+            -DAMDGPU_TARGETS="gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1033;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201"
+          if ($LASTEXITCODE -ne 0) { throw "Configuration failed" }
+          cmake --build build --config Release --parallel ${env:NUMBER_OF_PROCESSORS} --target ggml-hip
+          $timer.Stop()
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+          $elapsed = $timer.ElapsedMilliseconds
+          Write-Host "Configure and build took $elapsed ms"
+          "ms=$elapsed" >> $env:GITHUB_OUTPUT
+          "### before (e5a20b0c) — $($timer.Elapsed) with $env:NUMBER_OF_PROCESSORS jobs" >> $env:GITHUB_STEP_SUMMARY
+        id: timing
+      - name: Verify HIP backend was built
+        run: |
+          $hipDll = Get-ChildItem -Path build\bin\Release -Filter "ggml-hip*.dll" -ErrorAction SilentlyContinue
+          if (-not $hipDll) {
+            Write-Host "##[error]ggml-hip*.dll was NOT produced. The HIP backend silently failed to build."
+            Write-Host "Contents of build\bin\Release:"
+            Get-ChildItem build\bin\Release | Format-Table -AutoSize
+            exit 1
+          }
+          Write-Host "HIP backend artifact found:"
+          $hipDll | Format-Table FullName, Length -AutoSize
+          "DLL size in bytes: $($hipDll.Length)" >> $env:GITHUB_STEP_SUMMARY
+  after:
+    name: After (generic targets + RDNA 3.5 kernels)
+    if: github.repository == 'am17an/llama.cpp'
+    runs-on: windows-2022
+    timeout-minutes: 360
+    outputs:
+      ms: ${{ steps.timing.outputs.ms }}
+    steps:
+      - name: Clone
+        id: checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: 7b970f96ce45d7fe3a7e09a29c299187dbbdd410
+          persist-credentials: false
+      - name: Install Ninja
+        run: |
+          choco install ninja
+      - name: Setup ROCm
+        uses: ./.github/actions/windows-setup-rocm
+        with:
+          version: 10.0.0
+      - name: Setup ROCm Environment
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Activate venv from cache or fresh install
+          & C:\TheRock\build\.venv\Scripts\Activate.ps1
+
+          # Expand the devel tree (idempotent; no-op if already done during install)
+          rocm-sdk init
+          if ($LASTEXITCODE -ne 0) { throw "rocm-sdk init failed with exit code $LASTEXITCODE" }
+
+          # Get ROCm installation paths using the rocm-sdk CLI tool
+          $rocmPath = (rocm-sdk path --root)
+          if (-not $rocmPath) { throw "rocm-sdk path --root returned empty - devel package may not be installed" }
+          $rocmPath = $rocmPath.Trim()
+          $cmakePath = (rocm-sdk path --cmake).Trim()
+          $binPath = (rocm-sdk path --bin).Trim()
+          write-host "ROCm root: $rocmPath"
+          write-host "CMake path: $cmakePath"
+          write-host "Bin path: $binPath"
+
+          echo "HIP_PATH=$rocmPath" >> $env:GITHUB_ENV
+          echo "CMAKE_PREFIX_PATH=$cmakePath" >> $env:GITHUB_ENV
+          echo "HIP_DEVICE_LIB_PATH=$rocmPath\lib\llvm\amdgcn\bitcode" >> $env:GITHUB_ENV
+          echo "HIP_PLATFORM=amd" >> $env:GITHUB_ENV
+          echo "LLVM_PATH=$rocmPath\lib\llvm" >> $env:GITHUB_ENV
+          echo "$binPath" >> $env:GITHUB_PATH
+
+          # Keep venv in PATH for subsequent steps
+          echo "C:\TheRock\build\.venv\Scripts" >> $env:GITHUB_PATH
+      - name: Build
+        run: |
+          Get-CimInstance Win32_Processor | Format-Table Name, NumberOfLogicalProcessors
+          Write-Host "Build parallelism: $env:NUMBER_OF_PROCESSORS"
+          $timer = [System.Diagnostics.Stopwatch]::StartNew()
+          cmake -S . -B build `
+            -G "Ninja Multi-Config" `
+            -DCMAKE_PREFIX_PATH="${env:HIP_PATH}" `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_CPU=OFF `
+            -DGGML_HIP=ON -DGGML_CCACHE=OFF `
+            -DCMAKE_C_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang.exe" `
+            -DCMAKE_CXX_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang++.exe" `
+            -DCMAKE_C_FLAGS="-Wno-error=incompatible-pointer-types" `
+            -DCMAKE_HIP_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang.exe" `
+            -DHIP_PATH="${env:HIP_PATH}" `
+            -DGPU_TARGETS="gfx10-1-generic;gfx10-3-generic;gfx11-generic;gfx12-generic"
+          if ($LASTEXITCODE -ne 0) { throw "Configuration failed" }
+          cmake --build build --config Release --parallel ${env:NUMBER_OF_PROCESSORS} --target ggml-hip
+          $timer.Stop()
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+          $elapsed = $timer.ElapsedMilliseconds
+          Write-Host "Configure and build took $elapsed ms"
+          "ms=$elapsed" >> $env:GITHUB_OUTPUT
+          "### after (7b970f96) — $($timer.Elapsed) with $env:NUMBER_OF_PROCESSORS jobs" >> $env:GITHUB_STEP_SUMMARY
+        id: timing
+      - name: Verify HIP backend was built
+        run: |
+          $hipDll = Get-ChildItem -Path build\bin\Release -Filter "ggml-hip*.dll" -ErrorAction SilentlyContinue
+          if (-not $hipDll) {
+            Write-Host "##[error]ggml-hip*.dll was NOT produced. The HIP backend silently failed to build."
+            Write-Host "Contents of build\bin\Release:"
+            Get-ChildItem build\bin\Release | Format-Table -AutoSize
+            exit 1
+          }
+          Write-Host "HIP backend artifact found:"
+          $hipDll | Format-Table FullName, Length -AutoSize
+          "DLL size in bytes: $($hipDll.Length)" >> $env:GITHUB_STEP_SUMMARY
+  compare:
+    name: Compare clean build times
+    needs:
+      - before
+      - after
+    if: always() && github.repository == 'am17an/llama.cpp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report timing
+        env:
+          BEFORE: ${{ needs.before.outputs.ms }}
+          AFTER: ${{ needs.after.outputs.ms }}
+          BASE_STATUS: ${{ needs.before.result }}
+          PR_STATUS: ${{ needs.after.result }}
+        shell: python
+        run: |
+          import os
+          from datetime import timedelta
+          env = os.environ
+          with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("## Windows ROCm 10.0.0 · clean ggml-hip builds", file=summary)
+              print("Includes configure, compile and link. Excludes SDK installation and packaging. Compiler cache disabled.\n", file=summary)
+              for key in ["BEFORE", "AFTER"]:
+                  value = env[key]
+                  duration = timedelta(milliseconds=int(value)) if value else "no completed timing"
+                  print(f"* {key.title()} — {duration}", file=summary)
+              if env["BASE_STATUS"] == env["PR_STATUS"] == "success" and env["BEFORE"] and env["AFTER"]:
+                  before, after = int(env["BEFORE"]), int(env["AFTER"])
+                  target = "met" if 2 * after <= before else "missed"
+                  print(f"\n**Time saved {100 * (1 - after / before):.2f}% · speedup {before / after:.2f}× · 50% goal {target}**", file=summary)
+              else:
+                  print("\nIncomplete comparison. Check both jobs for errors or timeouts.", file=summary)
