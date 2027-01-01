@@ -1199,6 +1199,43 @@ static std::vector<float> get_logits(
     return ret;
 }
 
+// request the logits of only some of the tokens, they must match the same rows of a decode that outputs all of them
+static double check_output_subset(
+        llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref, bool encode) {
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_tokens = tokens.size();
+
+    if (llama_get_memory(lctx) != nullptr) {
+        llama_memory_clear(llama_get_memory(lctx), true);
+    }
+
+    // the first token has no output and the last one does, as in the prompt of a generation
+    const auto is_output = [&](uint32_t pos) { return pos % 5 == 3 || pos == n_tokens - 1; };
+
+    common_batch batch(lctx);
+    for (uint32_t pos = 0; pos < n_tokens; pos++) {
+        batch.add(tokens[pos], pos, 0, is_output(pos));
+    }
+    if (encode && llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch.get())) {
+        throw std::runtime_error("failed to encode batch");
+    }
+    if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode batch");
+    }
+
+    std::vector<float> ref;
+    std::vector<float> logits;
+    for (uint32_t pos = 0; pos < n_tokens; pos++) {
+        if (is_output(pos)) {
+            const float * logits_ith = llama_get_logits_ith(lctx, pos);
+            logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+            ref.insert(ref.end(), logits_ref.begin() + (size_t) pos*n_vocab, logits_ref.begin() + (size_t) (pos + 1)*n_vocab);
+        }
+    }
+
+    return nmse(ref, logits);
+}
+
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
 // returns the llama_process() error code
 static int32_t get_logits_mixed(
@@ -1790,6 +1827,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         if (nmse_val > nmse_max) {
                             test_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
+                        }
+                        const double nmse_subset = check_output_subset(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, logits_dev, encode);
+                        if (!(nmse_subset <= nmse_max)) {
+                            if (test_ok) {
+                                status_nmse = "\033[1;31mFAIL\033[0m (outputs)";
+                            }
+                            test_ok = false;
                         }
                         // the host tier served the misses: every expert that was uploaded went through it
                         if (dc.moe_cache_host_size > 0) {
